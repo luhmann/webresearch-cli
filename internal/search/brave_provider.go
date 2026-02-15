@@ -73,7 +73,7 @@ func (c *Client) performBraveSearch(endpoint string, apiKey string) ([]types.Sea
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("X-Subscription-Token", apiKey)
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.httpClientFor(ProviderBrave).Do(req)
 	if err != nil {
 		return nil, true, fmt.Errorf("brave request failed: %w", err)
 	}

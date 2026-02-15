@@ -34,6 +34,11 @@ type googleSearchRequest struct {
 
 type googleSearchResponse struct {
 	Candidates []struct {
+		Content struct {
+			Parts []struct {
+				Text string `json:"text"`
+			} `json:"parts"`
+		} `json:"content"`
 		GroundingMetadata struct {
 			GroundingChunks []struct {
 				Web struct {
@@ -49,16 +54,19 @@ type googleSearchResponse struct {
 			} `json:"groundingSupports"`
 		} `json:"groundingMetadata"`
 	} `json:"candidates"`
-	Error *struct {
+	ModelVersion string `json:"modelVersion"`
+	Error        *struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
 		Status  string `json:"status"`
 	} `json:"error,omitempty"`
 }
 
-func (c *Client) searchGoogle(query string, count int, apiKey string) ([]types.SearchResult, error) {
+// searchGoogleSynthesized calls the Gemini API with Google Search grounding
+// and returns a synthesized result with answer and grounded sources.
+func (c *Client) searchGoogleSynthesized(query string, count int, apiKey string) (Result, error) {
 	if strings.TrimSpace(apiKey) == "" {
-		return nil, fmt.Errorf("google api key cannot be empty")
+		return Result{}, fmt.Errorf("google api key cannot be empty")
 	}
 
 	body := googleSearchRequest{}
@@ -79,29 +87,29 @@ func (c *Client) searchGoogle(query string, count int, apiKey string) ([]types.S
 	}
 	body.Tools = []map[string]any{{"google_search": map[string]any{}}}
 	body.GenerationConfig.Temperature = 0
-	body.GenerationConfig.MaxOutputTokens = 512
+	body.GenerationConfig.MaxOutputTokens = 2048
 
 	encoded, err := json.Marshal(body)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal google search request: %w", err)
+		return Result{}, fmt.Errorf("failed to marshal google search request: %w", err)
 	}
 
 	endpoint := fmt.Sprintf(googleSearchURL, url.PathEscape(googleSearchModel), url.QueryEscape(apiKey))
 	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(encoded))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create google search request: %w", err)
+		return Result{}, fmt.Errorf("failed to create google search request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := doWithRetry(c.httpClientFor(ProviderGoogle), req, 3)
 	if err != nil {
-		return nil, fmt.Errorf("google search request failed: %w", err)
+		return Result{}, fmt.Errorf("google search request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 2_000_000))
 	if err != nil {
-		return nil, fmt.Errorf("failed to read google search response: %w", err)
+		return Result{}, fmt.Errorf("failed to read google search response: %w", err)
 	}
 
 	if resp.StatusCode >= http.StatusBadRequest {
@@ -109,29 +117,36 @@ func (c *Client) searchGoogle(query string, count int, apiKey string) ([]types.S
 		if json.Unmarshal(respBody, &parsedErr) == nil && parsedErr.Error != nil {
 			status := strings.TrimSpace(parsedErr.Error.Status)
 			if status != "" {
-				return nil, fmt.Errorf(
-					"google search failed (%d %s): %s",
-					resp.StatusCode,
-					status,
-					parsedErr.Error.Message,
-				)
+				return Result{}, fmt.Errorf("google search failed (%d %s): %s", resp.StatusCode, status, parsedErr.Error.Message)
 			}
 			codeStr := strconv.Itoa(parsedErr.Error.Code)
-			return nil, fmt.Errorf("google search failed (%d %s): %s", resp.StatusCode, codeStr, parsedErr.Error.Message)
+			return Result{}, fmt.Errorf("google search failed (%d %s): %s", resp.StatusCode, codeStr, parsedErr.Error.Message)
 		}
-		return nil, fmt.Errorf("google search failed (%d): %s", resp.StatusCode, truncate(string(respBody), 300))
+		return Result{}, fmt.Errorf("google search failed (%d): %s", resp.StatusCode, truncate(string(respBody), 300))
 	}
 
 	var parsed googleSearchResponse
 	if err := json.Unmarshal(respBody, &parsed); err != nil {
-		return nil, fmt.Errorf("failed to parse google search response: %w", err)
+		return Result{}, fmt.Errorf("failed to parse google search response: %w", err)
 	}
 
 	if len(parsed.Candidates) == 0 {
-		return nil, nil
+		return Result{}, fmt.Errorf("google search returned no candidates")
 	}
 
-	grounding := parsed.Candidates[0].GroundingMetadata
+	candidate := parsed.Candidates[0]
+	grounding := candidate.GroundingMetadata
+
+	// Extract synthesized answer text from content parts.
+	var answerParts []string
+	for _, part := range candidate.Content.Parts {
+		if strings.TrimSpace(part.Text) != "" {
+			answerParts = append(answerParts, part.Text)
+		}
+	}
+	answer := strings.TrimSpace(strings.Join(answerParts, "\n\n"))
+
+	// Map grounding supports (snippets) to URLs.
 	snippetsByURL := map[string]string{}
 	for _, support := range grounding.GroundingSupports {
 		snippet := strings.TrimSpace(support.Segment.Text)
@@ -152,7 +167,8 @@ func (c *Client) searchGoogle(query string, count int, apiKey string) ([]types.S
 		}
 	}
 
-	results := make([]types.SearchResult, 0, len(grounding.GroundingChunks))
+	// Extract deduplicated sources from grounding chunks.
+	var sources []types.SearchSource
 	seen := map[string]struct{}{}
 	for _, chunk := range grounding.GroundingChunks {
 		u := strings.TrimSpace(chunk.Web.URI)
@@ -168,15 +184,32 @@ func (c *Client) searchGoogle(query string, count int, apiKey string) ([]types.S
 		if title == "" {
 			title = "Untitled"
 		}
-		results = append(results, types.SearchResult{
-			Title:       title,
-			URL:         u,
-			Description: snippetsByURL[u],
+		sources = append(sources, types.SearchSource{
+			Title:   title,
+			URL:     u,
+			Snippet: snippetsByURL[u],
 		})
-		if count > 0 && len(results) >= count {
+		if count > 0 && len(sources) >= count {
 			break
 		}
 	}
 
-	return results, nil
+	if answer == "" && len(sources) == 0 {
+		return Result{}, fmt.Errorf("google search returned no results")
+	}
+
+	model := parsed.ModelVersion
+	if model == "" {
+		model = googleSearchModel
+	}
+
+	return Result{
+		Provider: ProviderGoogle,
+		Synthesized: &types.SynthesizedResult{
+			Provider: string(ProviderGoogle),
+			Answer:   answer,
+			Sources:  sources,
+			Model:    model,
+		},
+	}, nil
 }

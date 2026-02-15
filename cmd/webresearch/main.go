@@ -35,6 +35,7 @@ type jsonOutput struct {
 	Meta    struct {
 		ResultsRequested int                    `json:"results_requested"`
 		ResultsProcessed int                    `json:"results_processed"`
+		Provider         string                 `json:"provider,omitempty"`
 		Model            string                 `json:"model"`
 		DomainsSeen      []string               `json:"domains_seen,omitempty"`
 		ResultsDeduped   int                    `json:"results_deduped"`
@@ -271,7 +272,12 @@ func buildJSONOutput(query string, result research.RunResult) jsonOutput {
 	}
 	out.Meta.ResultsRequested = result.Stats.ResultsRequested
 	out.Meta.ResultsProcessed = len(result.Processed)
-	out.Meta.Model = "haiku"
+	out.Meta.Provider = result.Stats.Provider
+	model := result.Stats.Model
+	if model == "" {
+		model = "haiku"
+	}
+	out.Meta.Model = model
 	out.Meta.DomainsSeen = result.Stats.DomainsSeen
 	out.Meta.ResultsDeduped = result.Stats.ResultsDeduped
 	out.Meta.ChunksConsidered = result.Stats.ChunksConsidered

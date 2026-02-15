@@ -14,15 +14,23 @@ type mockSearchClient struct {
 	calls     []string
 }
 
-func (m *mockSearchClient) Search(query string, count int, _ search.Options) ([]types.SearchResult, error) {
+func (m *mockSearchClient) Search(query string, count int, opts search.Options) ([]types.SearchResult, error) {
+	result, err := m.SearchWithResult(query, count, opts)
+	if err != nil {
+		return nil, err
+	}
+	return result.URLResults, nil
+}
+
+func (m *mockSearchClient) SearchWithResult(query string, count int, _ search.Options) (search.Result, error) {
 	m.calls = append(m.calls, query)
 	if results, exists := m.responses[query]; exists {
-		return results, nil
+		return search.Result{Provider: search.ProviderBrave, URLResults: results}, nil
 	}
 	if results, exists := m.responses["*"]; exists {
-		return results, nil
+		return search.Result{Provider: search.ProviderBrave, URLResults: results}, nil
 	}
-	return nil, nil
+	return search.Result{Provider: search.ProviderBrave}, nil
 }
 
 type mockFetchClient struct {

@@ -47,6 +47,8 @@ type RunStats struct {
 	RoundsExecuted   int
 	FollowupQueries  []string
 	Conflicts        []types.SourceConflict
+	Provider         string
+	Model            string
 }
 
 type RunResult struct {
@@ -63,6 +65,7 @@ type domainQuality struct {
 
 type SearchClient interface {
 	Search(query string, count int, opts search.Options) ([]types.SearchResult, error)
+	SearchWithResult(query string, count int, opts search.Options) (search.Result, error)
 }
 
 type FetchClient interface {
@@ -163,10 +166,40 @@ func (p *Pipeline) Run(opts RunOptions) (RunResult, error) {
 		searchOpts := opts.SearchOptions
 		searchOpts.Debug = opts.Debug
 		searchOpts.Debugf = opts.Debugf
-		rawResults, err := p.searchClient.Search(currentQuery, resultsForRound, searchOpts)
+		searchResult, err := p.searchClient.SearchWithResult(currentQuery, resultsForRound, searchOpts)
 		if err != nil {
 			return RunResult{}, err
 		}
+
+		if stats.Provider == "" {
+			stats.Provider = string(searchResult.Provider)
+		}
+
+		// Smart routing: synthesized providers bypass fetch+summarize.
+		if searchResult.IsSynthesized() {
+			synthesized := searchResult.Synthesized
+			if stats.Model == "" {
+				stats.Model = synthesized.Model
+			}
+			debugf(opts, "round %d synthesized answer from %s (%d sources)", round, synthesized.Provider, len(synthesized.Sources))
+			roundProcessed := synthesizedToProcessed(synthesized, round)
+			processed = append(processed, roundProcessed...)
+			stats.RawResults += len(synthesized.Sources)
+			for _, src := range synthesized.Sources {
+				if u := strings.TrimSpace(src.URL); u != "" {
+					seenURLs[u] = struct{}{}
+					_, domain, ok := search.CanonicalizeURL(u)
+					if ok && domain != "" {
+						domainSet[domain] = struct{}{}
+					}
+				}
+			}
+			// Synthesized results don't do multi-round investigation.
+			break
+		}
+
+		// URL provider path: fetch + summarize.
+		rawResults := searchResult.URLResults
 		stats.RawResults += len(rawResults)
 
 		postProcessed, postStats := search.PostProcessResultsWithStats(rawResults, search.PostProcessOptions{
@@ -289,6 +322,53 @@ func (p *Pipeline) processSearchResults(opts RunOptions, results []types.SearchR
 	}
 
 	return processed, roundStats
+}
+
+// synthesizedToProcessed converts a synthesized provider result into ProcessedResult entries.
+// The main answer becomes one high-confidence result; additional sources are listed separately.
+func synthesizedToProcessed(result *types.SynthesizedResult, round int) []types.ProcessedResult {
+	if result == nil {
+		return nil
+	}
+
+	title := "Web Search Result"
+	primaryURL := ""
+	if len(result.Sources) > 0 {
+		title = result.Sources[0].Title
+		primaryURL = result.Sources[0].URL
+	}
+
+	main := types.ProcessedResult{
+		Title:      title,
+		URL:        primaryURL,
+		Answer:     strings.TrimSpace(result.Answer),
+		Status:     types.SummaryStatusAnswered,
+		Confidence: types.SummaryConfidenceHigh,
+		Round:      round,
+		Provider:   result.Provider,
+	}
+
+	out := []types.ProcessedResult{main}
+
+	// Add remaining sources as individual entries so the consumer sees all referenced URLs.
+	for i := 1; i < len(result.Sources); i++ {
+		src := result.Sources[i]
+		snippet := src.Snippet
+		if snippet == "" {
+			snippet = src.CitedText
+		}
+		out = append(out, types.ProcessedResult{
+			Title:      src.Title,
+			URL:        src.URL,
+			Answer:     snippet,
+			Status:     types.SummaryStatusAnswered,
+			Confidence: types.SummaryConfidenceMedium,
+			Round:      round,
+			Provider:   result.Provider,
+		})
+	}
+
+	return out
 }
 
 func buildResultsFromURLs(input []string) []types.SearchResult {

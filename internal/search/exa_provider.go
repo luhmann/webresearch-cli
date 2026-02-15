@@ -50,7 +50,7 @@ func (c *Client) searchExa(query string, count int, apiKey string) ([]types.Sear
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("x-api-key", apiKey)
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := doWithRetry(c.httpClientFor(ProviderExa), req, 3)
 	if err != nil {
 		return nil, fmt.Errorf("exa request failed: %w", err)
 	}
