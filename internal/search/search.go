@@ -1,21 +1,40 @@
 package search
 
 import (
-	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
 	"webresearch-cli-go/internal/types"
 )
 
-const braveSearchURL = "https://api.search.brave.com/res/v1/web/search"
+type Provider string
 
-var ErrRateLimited = errors.New("brave rate limit hit after retries")
+const (
+	ProviderAuto      Provider = "auto"
+	ProviderExa       Provider = "exa"
+	ProviderGoogle    Provider = "google"
+	ProviderAnthropic Provider = "anthropic"
+	ProviderBrave     Provider = "brave"
+)
+
+var defaultAutoProviderOrder = []Provider{
+	ProviderExa,
+	ProviderGoogle,
+	ProviderAnthropic,
+	ProviderBrave,
+}
+
+type Options struct {
+	Provider     Provider
+	ExaKey       string
+	GoogleKey    string
+	AnthropicKey string
+	BraveKey     string
+	Debug        bool
+	Debugf       func(format string, args ...any)
+}
 
 type Client struct {
 	httpClient *http.Client
@@ -27,113 +46,124 @@ func NewClient() *Client {
 	}
 }
 
-type braveResponse struct {
-	Web struct {
-		Results []struct {
-			Title       string `json:"title"`
-			URL         string `json:"url"`
-			Description string `json:"description"`
-		} `json:"results"`
-	} `json:"web"`
+func ParseProvider(raw string) (Provider, error) {
+	normalized := Provider(strings.ToLower(strings.TrimSpace(raw)))
+	switch normalized {
+	case "", ProviderAuto:
+		return ProviderAuto, nil
+	case ProviderExa, ProviderGoogle, ProviderAnthropic, ProviderBrave:
+		return normalized, nil
+	default:
+		return "", fmt.Errorf("invalid --provider value %q (expected auto, exa, google, anthropic, brave)", raw)
+	}
 }
 
-func (c *Client) Search(query string, count int, apiKey string) ([]types.SearchResult, error) {
+func (c *Client) Search(query string, count int, opts Options) ([]types.SearchResult, error) {
 	if strings.TrimSpace(query) == "" {
 		return nil, fmt.Errorf("query cannot be empty")
 	}
 	if count <= 0 {
 		return nil, fmt.Errorf("count must be greater than 0")
 	}
-	if strings.TrimSpace(apiKey) == "" {
-		return nil, fmt.Errorf("brave api key cannot be empty")
-	}
 
-	endpoint, err := url.Parse(braveSearchURL)
+	provider, err := ParseProvider(string(opts.Provider))
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse brave search URL: %w", err)
+		return nil, err
+	}
+	if provider == "" {
+		provider = ProviderAuto
 	}
 
-	params := endpoint.Query()
-	params.Set("q", query)
-	params.Set("count", fmt.Sprintf("%d", count))
-	endpoint.RawQuery = params.Encode()
+	chain := c.resolveProviderChain(provider, opts)
+	if len(chain) == 0 {
+		return nil, fmt.Errorf("no configured search providers for --provider=%s", provider)
+	}
 
-	backoff := time.Second
-	for attempt := 1; attempt <= 3; attempt++ {
-		results, shouldRetry, err := c.performSearch(endpoint.String(), apiKey)
-		if shouldRetry {
-			if attempt == 3 {
-				if err != nil {
-					return nil, err
-				}
-				return nil, ErrRateLimited
-			}
-			time.Sleep(backoff)
-			backoff *= 2
+	failures := make([]string, 0, len(chain))
+	for _, p := range chain {
+		key := keyForProvider(p, opts)
+		if strings.TrimSpace(key) == "" {
 			continue
 		}
+
+		debugf(opts, "search provider %s: attempting query", p)
+		results, err := c.searchWithProvider(p, query, count, key)
 		if err != nil {
-			return nil, err
+			debugf(opts, "search provider %s failed: %v", p, err)
+			failures = append(failures, fmt.Sprintf("%s: %v", p, err))
+			continue
 		}
+		if len(results) == 0 {
+			debugf(opts, "search provider %s returned zero results", p)
+			failures = append(failures, fmt.Sprintf("%s: returned no results", p))
+			continue
+		}
+
+		debugf(opts, "search provider %s succeeded with %d results", p, len(results))
 		return results, nil
 	}
 
-	return nil, fmt.Errorf("search failed unexpectedly")
+	if len(failures) == 0 {
+		return nil, fmt.Errorf("no configured search providers for --provider=%s", provider)
+	}
+	return nil, fmt.Errorf("all configured search providers failed (%s)", strings.Join(failures, " | "))
 }
 
-func (c *Client) performSearch(endpoint string, apiKey string) ([]types.SearchResult, bool, error) {
-	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, false, fmt.Errorf("failed to create request: %w", err)
-	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("X-Subscription-Token", apiKey)
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, true, fmt.Errorf("brave request failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 2_000_000))
-	if err != nil {
-		return nil, false, fmt.Errorf("failed to read response body: %w", err)
+func (c *Client) resolveProviderChain(provider Provider, opts Options) []Provider {
+	if provider != ProviderAuto {
+		if keyForProvider(provider, opts) == "" {
+			return nil
+		}
+		return []Provider{provider}
 	}
 
-	if resp.StatusCode == http.StatusTooManyRequests {
-		return nil, true, nil
-	}
-	if resp.StatusCode >= http.StatusBadRequest {
-		return nil, false, fmt.Errorf(
-			"brave search failed (%d): %s",
-			resp.StatusCode,
-			truncate(string(body), 300),
-		)
-	}
-
-	var parsed braveResponse
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, false, fmt.Errorf("failed to parse brave response: %w", err)
-	}
-
-	results := make([]types.SearchResult, 0, len(parsed.Web.Results))
-	for _, item := range parsed.Web.Results {
-		u := strings.TrimSpace(item.URL)
-		if u == "" {
+	chain := make([]Provider, 0, len(defaultAutoProviderOrder))
+	for _, candidate := range defaultAutoProviderOrder {
+		if strings.TrimSpace(keyForProvider(candidate, opts)) == "" {
 			continue
 		}
-		title := strings.TrimSpace(item.Title)
-		if title == "" {
-			title = "Untitled"
-		}
-		results = append(results, types.SearchResult{
-			Title:       title,
-			URL:         u,
-			Description: strings.TrimSpace(item.Description),
-		})
+		chain = append(chain, candidate)
 	}
+	return chain
+}
 
-	return results, false, nil
+func keyForProvider(provider Provider, opts Options) string {
+	switch provider {
+	case ProviderExa:
+		return strings.TrimSpace(opts.ExaKey)
+	case ProviderGoogle:
+		return strings.TrimSpace(opts.GoogleKey)
+	case ProviderAnthropic:
+		return strings.TrimSpace(opts.AnthropicKey)
+	case ProviderBrave:
+		return strings.TrimSpace(opts.BraveKey)
+	default:
+		return ""
+	}
+}
+
+func (c *Client) searchWithProvider(provider Provider, query string, count int, apiKey string) ([]types.SearchResult, error) {
+	switch provider {
+	case ProviderExa:
+		return c.searchExa(query, count, apiKey)
+	case ProviderGoogle:
+		return c.searchGoogle(query, count, apiKey)
+	case ProviderAnthropic:
+		return c.searchAnthropic(query, count, apiKey)
+	case ProviderBrave:
+		return c.searchBrave(query, count, apiKey)
+	default:
+		return nil, fmt.Errorf("unsupported search provider %q", provider)
+	}
+}
+
+func debugf(opts Options, format string, args ...any) {
+	if !opts.Debug {
+		return
+	}
+	if opts.Debugf != nil {
+		opts.Debugf(format, args...)
+	}
 }
 
 func truncate(s string, max int) string {

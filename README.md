@@ -11,7 +11,12 @@ for API keys.
 
 ## Features
 
-- Brave Search API for discovery
+- Multi-provider web discovery with fallback chain (auto order: Exa →
+  Google → Anthropic → Brave):
+  - Exa
+  - Google (Gemini grounded web search)
+  - Anthropic web search
+  - Brave (direct implementation retained)
 - Two-stage extraction:
   - `go-trafilatura` first
   - Jina Reader fallback for JS-heavy pages
@@ -25,8 +30,17 @@ for API keys.
 
 ## Requirements at runtime
 
-- `BRAVE_API_KEY` (required unless `--url` is used)
-- `ANTHROPIC_API_KEY` (only required unless `--no-summarize` is used)
+Search credentials (unless `--url` is used):
+
+- At least one of:
+  - `EXA_API_KEY`
+  - `GOOGLE_API_KEY` (or `GEMINI_API_KEY`)
+  - `ANTHROPIC_API_KEY`
+  - `BRAVE_API_KEY`
+
+Summarization credential (unless `--no-summarize` is used):
+
+- `ANTHROPIC_API_KEY`
 
 No Python required.
 
@@ -47,8 +61,11 @@ make build
 > Note: with Go's standard flag parser, place flags before the query.
 
 ```bash
-# Basic usage
+# Basic usage (auto provider fallback chain)
 webresearch "how does asyncio.gather handle exceptions"
+
+# Force a specific provider
+webresearch --provider exa "rust lifetime elision rules"
 
 # Fewer results
 webresearch "rust lifetime elision rules" --results 3
@@ -79,6 +96,7 @@ webresearch --debug --site github.com "nakadi java client subscription"
 
 - `query` (required positional)
 - `--mode` `standard|investigate` (default: `standard`)
+- `--provider` `auto|exa|google|anthropic|brave` (default: `auto`)
 - `--results`, `-n` number of search results (default: `8`)
 - `--round-results` search results per follow-up round (default: `6`)
 - `--max-rounds` maximum rounds in investigate mode (default: `2`)
@@ -89,8 +107,10 @@ webresearch --debug --site github.com "nakadi java client subscription"
 - `--json` JSON output mode with metadata
 - `--debug` print retrieval/ranking diagnostics to stderr
 - `--no-summarize` skip summarizer and return extracted content
+- `--exa-key` override Exa API key
+- `--google-key` override Google API key
 - `--brave-key` override Brave API key
-- `--anthropic-key` override Anthropic API key
+- `--anthropic-key` override Anthropic API key (also used by Anthropic search provider)
 
 ## Portable release builds
 

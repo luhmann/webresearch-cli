@@ -61,9 +61,12 @@ func run(args []string) int {
 	maxRounds := fs.Int("max-rounds", 2, "Maximum research rounds in investigate mode")
 	timeBudgetSec := fs.Int("time-budget-sec", 120, "Maximum runtime budget in seconds")
 	mode := fs.String("mode", string(research.ModeStandard), "Research mode: standard or investigate")
+	provider := fs.String("provider", string(search.ProviderAuto), "Search provider: auto, exa, google, anthropic, brave")
 	jsonMode := fs.Bool("json", false, "Output structured JSON")
 	debugMode := fs.Bool("debug", false, "Print debug diagnostics to stderr")
 	noSummarize := fs.Bool("no-summarize", false, "Skip summarization and return raw extracted content")
+	exaKey := fs.String("exa-key", "", "Exa API key (fallback: EXA_API_KEY env var)")
+	googleKey := fs.String("google-key", "", "Google API key (fallback: GOOGLE_API_KEY or GEMINI_API_KEY env var)")
 	braveKey := fs.String("brave-key", "", "Brave API key (fallback: BRAVE_API_KEY env var)")
 	anthropicKey := fs.String("anthropic-key", "", "Anthropic API key (fallback: ANTHROPIC_API_KEY env var)")
 
@@ -99,6 +102,11 @@ func run(args []string) int {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		return 2
 	}
+	selectedProvider, err := search.ParseProvider(*provider)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		return 2
+	}
 
 	useDirectURLs := len(directURLs) > 0
 	if !useDirectURLs && *results <= 0 {
@@ -118,33 +126,36 @@ func run(args []string) int {
 		return 2
 	}
 
-	finalBraveKey := strings.TrimSpace(*braveKey)
+	finalExaKey := resolveAPIKey(*exaKey, "EXA_API_KEY")
+	finalGoogleKey := resolveAPIKey(*googleKey, "GOOGLE_API_KEY", "GEMINI_API_KEY")
+	finalBraveKey := resolveAPIKey(*braveKey, "BRAVE_API_KEY")
+	finalAnthropicKey := resolveAPIKey(*anthropicKey, "ANTHROPIC_API_KEY")
+
+	searchOptions := search.Options{
+		Provider:     selectedProvider,
+		ExaKey:       finalExaKey,
+		GoogleKey:    finalGoogleKey,
+		AnthropicKey: finalAnthropicKey,
+		BraveKey:     finalBraveKey,
+	}
+
 	if !useDirectURLs {
-		if finalBraveKey == "" {
-			finalBraveKey = strings.TrimSpace(os.Getenv("BRAVE_API_KEY"))
-		}
-		if finalBraveKey == "" {
-			fmt.Fprintln(os.Stderr, "Error: missing Brave API key. Set BRAVE_API_KEY or use --brave-key.")
+		if err := validateSearchCredentials(selectedProvider, searchOptions); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			return 2
 		}
 	}
 
-	finalAnthropicKey := strings.TrimSpace(*anthropicKey)
-	if !*noSummarize {
-		if finalAnthropicKey == "" {
-			finalAnthropicKey = strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY"))
-		}
-		if finalAnthropicKey == "" {
-			fmt.Fprintln(os.Stderr, "Error: missing Anthropic API key. Set ANTHROPIC_API_KEY or use --anthropic-key.")
-			return 2
-		}
+	if !*noSummarize && finalAnthropicKey == "" {
+		fmt.Fprintln(os.Stderr, "Error: missing Anthropic API key. Set ANTHROPIC_API_KEY or use --anthropic-key.")
+		return 2
 	}
 
 	pipeline := research.NewPipeline(search.NewClient(), fetch.NewClient(), summarize.NewClient())
 	pipelineResult, err := pipeline.Run(research.RunOptions{
 		Mode:          selectedMode,
 		Query:         query,
-		BraveKey:      finalBraveKey,
+		SearchOptions: searchOptions,
 		AnthropicKey:  finalAnthropicKey,
 		NoSummarize:   *noSummarize,
 		Results:       *results,
@@ -199,6 +210,57 @@ func parseMode(raw string) (research.Mode, error) {
 		return research.ModeInvestigate, nil
 	default:
 		return "", fmt.Errorf("invalid --mode value %q (expected standard or investigate)", raw)
+	}
+}
+
+func resolveAPIKey(flagValue string, envNames ...string) string {
+	resolved := strings.TrimSpace(flagValue)
+	if resolved != "" {
+		return resolved
+	}
+	for _, envName := range envNames {
+		candidate := strings.TrimSpace(os.Getenv(envName))
+		if candidate != "" {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func validateSearchCredentials(provider search.Provider, opts search.Options) error {
+	hasExa := strings.TrimSpace(opts.ExaKey) != ""
+	hasGoogle := strings.TrimSpace(opts.GoogleKey) != ""
+	hasAnthropic := strings.TrimSpace(opts.AnthropicKey) != ""
+	hasBrave := strings.TrimSpace(opts.BraveKey) != ""
+
+	switch provider {
+	case search.ProviderAuto:
+		if hasExa || hasGoogle || hasAnthropic || hasBrave {
+			return nil
+		}
+		return fmt.Errorf("missing search provider credentials: set at least one of EXA_API_KEY, GOOGLE_API_KEY (or GEMINI_API_KEY), ANTHROPIC_API_KEY, BRAVE_API_KEY")
+	case search.ProviderExa:
+		if hasExa {
+			return nil
+		}
+		return fmt.Errorf("missing Exa API key. Set EXA_API_KEY or use --exa-key")
+	case search.ProviderGoogle:
+		if hasGoogle {
+			return nil
+		}
+		return fmt.Errorf("missing Google API key. Set GOOGLE_API_KEY (or GEMINI_API_KEY) or use --google-key")
+	case search.ProviderAnthropic:
+		if hasAnthropic {
+			return nil
+		}
+		return fmt.Errorf("missing Anthropic API key. Set ANTHROPIC_API_KEY or use --anthropic-key")
+	case search.ProviderBrave:
+		if hasBrave {
+			return nil
+		}
+		return fmt.Errorf("missing Brave API key. Set BRAVE_API_KEY or use --brave-key")
+	default:
+		return fmt.Errorf("unsupported search provider %q", provider)
 	}
 }
 

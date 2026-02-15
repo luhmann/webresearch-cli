@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"webresearch-cli-go/internal/search"
 	"webresearch-cli-go/internal/types"
 )
 
@@ -13,7 +14,7 @@ type mockSearchClient struct {
 	calls     []string
 }
 
-func (m *mockSearchClient) Search(query string, count int, apiKey string) ([]types.SearchResult, error) {
+func (m *mockSearchClient) Search(query string, count int, _ search.Options) ([]types.SearchResult, error) {
 	m.calls = append(m.calls, query)
 	if results, exists := m.responses[query]; exists {
 		return results, nil
@@ -106,7 +107,7 @@ func TestPipelineInvestigateModeWithMockedBraveAndAnthropic(t *testing.T) {
 		RoundResults:  2,
 		MaxRounds:     2,
 		TimeBudgetSec: 30,
-		BraveKey:      "test-brave",
+		SearchOptions: search.Options{Provider: search.ProviderBrave, BraveKey: "test-brave"},
 		AnthropicKey:  "test-anthropic",
 	})
 	if err != nil {
@@ -178,7 +179,7 @@ func TestPipelineInvestigateModeEarlyStopsOnCoverage(t *testing.T) {
 		RoundResults:  3,
 		MaxRounds:     3,
 		TimeBudgetSec: 20,
-		BraveKey:      "test-brave",
+		SearchOptions: search.Options{Provider: search.ProviderBrave, BraveKey: "test-brave"},
 		AnthropicKey:  "test-anthropic",
 	})
 	if err != nil {
@@ -212,7 +213,7 @@ func TestPipelineStandardModeFallbackWhenAnthropicFails(t *testing.T) {
 		Query:         query,
 		Results:       2,
 		TimeBudgetSec: 10,
-		BraveKey:      "test-brave",
+		SearchOptions: search.Options{Provider: search.ProviderBrave, BraveKey: "test-brave"},
 		AnthropicKey:  "test-anthropic",
 	})
 	if err != nil {

@@ -22,7 +22,7 @@ const (
 type RunOptions struct {
 	Mode          Mode
 	Query         string
-	BraveKey      string
+	SearchOptions search.Options
 	AnthropicKey  string
 	NoSummarize   bool
 	Results       int
@@ -62,7 +62,7 @@ type domainQuality struct {
 }
 
 type SearchClient interface {
-	Search(query string, count int, apiKey string) ([]types.SearchResult, error)
+	Search(query string, count int, opts search.Options) ([]types.SearchResult, error)
 }
 
 type FetchClient interface {
@@ -160,7 +160,10 @@ func (p *Pipeline) Run(opts RunOptions) (RunResult, error) {
 		stats.RoundsExecuted = round
 
 		debugf(opts, "round %d query: %s", round, currentQuery)
-		rawResults, err := p.searchClient.Search(currentQuery, resultsForRound, opts.BraveKey)
+		searchOpts := opts.SearchOptions
+		searchOpts.Debug = opts.Debug
+		searchOpts.Debugf = opts.Debugf
+		rawResults, err := p.searchClient.Search(currentQuery, resultsForRound, searchOpts)
 		if err != nil {
 			return RunResult{}, err
 		}
