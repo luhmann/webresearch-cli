@@ -6,7 +6,21 @@
       "Bash(go test:*)",
       "Bash(gofmt:*)",
       "Bash(go vet:*)",
-      "Bash(git status:*)"
+      "Bash(git status:*)",
+      "WebFetch(domain:en.wikipedia.org)",
+      "WebFetch(domain:de.wikipedia.org)",
+      "WebFetch(domain:api.stackexchange.com)",
+      "WebFetch(domain:www.reddit.com)"
     ]
+  },
+  "sandbox": {
+    "enabled": true,
+    "autoAllowBashIfSandboxed": true,
+    "network": {
+      "allowUnixSockets": [
+        "~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"
+      ],
+      "allowLocalBinding": true
+    }
   }
 }

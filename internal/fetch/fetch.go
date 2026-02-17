@@ -23,11 +23,13 @@ var multilineBreakRE = regexp.MustCompile(`\n{3,}`)
 
 type Client struct {
 	httpClient *http.Client
+	scrapers   []Scraper
 }
 
 func NewClient() *Client {
 	return &Client{
 		httpClient: &http.Client{Timeout: 25 * time.Second},
+		scrapers:   defaultScrapers(),
 	}
 }
 
@@ -36,6 +38,25 @@ func (c *Client) Fetch(urlStr string) (string, error) {
 		return "", fmt.Errorf("blocked unsafe URL target")
 	}
 
+	// Try site-specific scrapers first.
+	var scraperContent string
+	for _, s := range c.scrapers {
+		result, err := s.Scrape(urlStr, c.httpClient)
+		if err != nil {
+			// URL matched but extraction failed — fall through to generic.
+			break
+		}
+		if result != nil {
+			if len(result.Content) >= trafilaturaMinSuccessChars {
+				return truncate(result.Content, maxContentChars), nil
+			}
+			// Keep short scraper content as fallback.
+			scraperContent = result.Content
+			break
+		}
+	}
+
+	// Generic path: trafilatura → Jina fallback.
 	content, err := c.fetchViaTrafilatura(urlStr)
 	if err == nil && content != "" && len(content) >= trafilaturaMinSuccessChars {
 		return truncate(content, maxContentChars), nil
@@ -44,6 +65,11 @@ func (c *Client) Fetch(urlStr string) (string, error) {
 	fallback, fallbackErr := c.fetchViaJina(urlStr)
 	if fallbackErr == nil && strings.TrimSpace(fallback) != "" {
 		return truncate(fallback, maxContentChars), nil
+	}
+
+	// If a scraper returned short but valid content, prefer it over nothing.
+	if scraperContent != "" {
+		return truncate(scraperContent, maxContentChars), nil
 	}
 
 	if err != nil {
